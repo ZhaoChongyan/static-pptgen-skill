@@ -1,0 +1,12 @@
+# Windows 批处理必须是 CRLF，否则 cmd 解析可能出问题
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 脚本和文档统一 LF，跨平台安全
+*.py  text eol=lf
+*.md  text eol=lf
+
+# 二进制产物不做换行转换
+*.pptx binary
+*.png  binary
+*.jpg  binary
