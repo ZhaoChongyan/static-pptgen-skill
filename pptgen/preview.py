@@ -190,7 +190,10 @@ def render(path, outdir):
         try:
             bg = "#" + str(slide.background.fill.fore_color.rgb)
         except Exception:
-            pass
+            try:                              # 模板模式：底色在母版上
+                bg = "#" + str(slide.slide_layout.slide_master.background.fill.fore_color.rgb)
+            except Exception:
+                pass
         im = Image.new("RGB", (W, H), bg)
         d = ImageDraw.Draw(im)
         for sh in slide.shapes:
@@ -227,3 +230,12 @@ if __name__ == "__main__":
     Path(outdir).mkdir(parents=True, exist_ok=True)
     for p in render(src, outdir):
         print(p)
+    try:
+        prs = Presentation(src)
+        extra = sum(1 for m in prs.slide_masters
+                    for s in m.shapes if not s.is_placeholder)
+        if extra:
+            print(f"提示：母版上有 {extra} 个装饰形状（色条、页眉、校徽等），"
+                  f"预览不绘制它们，最终以 PowerPoint 里打开为准。")
+    except Exception:
+        pass

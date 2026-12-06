@@ -20,6 +20,9 @@ from pptx import Presentation
 from pptx.dml.color import RGBColor
 from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
+from pptx.opc.constants import RELATIONSHIP_TYPE as RT
+from pptx.oxml import parse_xml
+from pptx.oxml.ns import qn
 from pptx.util import Emu, Pt
 
 # Windows 控制台默认 GBK，中文 print 会炸，这里统一成 utf-8
@@ -32,6 +35,7 @@ except Exception:
 IN = 914400                      # 1 英寸 = 914400 EMU
 W = int(13.3333 * IN)            # 16:9
 H = int(7.5 * IN)
+TEMPLATE_DIR = Path(__file__).resolve().parent / "templates"
 
 TYPES = ("封面", "封底", "目录", "章节", "正文")
 LABEL_RE = re.compile(r"^(类型|标题|副标题|文本|条目|表格|表注|图片|备注)[:：]\s*(.*)$")
@@ -44,6 +48,12 @@ PRESETS = {
     "深蓝": dict(bg="FFFFFF", fg="1A2233", a1="2D5BE3", a2="5B8DEF", a3="A8C4F2"),
     "墨绿": dict(bg="F7F8F4", fg="1C2A22", a1="2E6B4F", a2="4F9176", a3="A9CBB8"),
     "暖橙": dict(bg="FFFDF8", fg="2B2118", a1="D2691E", a2="E89B4A", a3="F5D2AE"),
+    # 深底模板（红头、中国风这类）用的浅字配色
+    "红金": dict(bg="8C1010", fg="F5E6C8", a1="FFD966", a2="F2B233", a3="6B0F0F"),
+    "暗夜": dict(bg="141A24", fg="E8EEF6", a1="D6B36A", a2="A8C4F2", a3="26303F"),
+    # 浅底模板用的彩色配色
+    "中国红": dict(bg="FFF9F0", fg="2B1B17", a1="C00000", a2="D94A00", a3="F6DCC4"),
+    "青绿": dict(bg="FFFFFF", fg="1B3A42", a1="1F8F8A", a2="46B5AE", a3="D7EEF0"),
 }
 COLOR_KEYS = {"背景": "bg", "前景": "fg", "主题色1": "a1", "主题色2": "a2", "主题色3": "a3"}
 
@@ -156,8 +166,8 @@ def parse(text):
 def resolve_palette(header):
     name = header.get("配色", "").strip()
     if not name:
-        return dict(PRESETS["深蓝"]), None
-    if name in PRESETS:
+        pal = dict(PRESETS["深蓝"])
+    elif name in PRESETS:
         pal = dict(PRESETS[name])
     elif name == "自定义":
         pal = dict(PRESETS["深蓝"])
@@ -170,6 +180,171 @@ def resolve_palette(header):
                 return None, f"{k}「{header[k]}」不是 6 位十六进制"
             pal[field] = v.upper()
     return pal, None
+
+
+# ---------------------------------------------------------------- 模板
+
+def resolve_template(name, base):
+    """`模板：模板示例` 找内置模板，`模板：xxx.pptx` 当路径（相对文稿目录）。"""
+    p = Path(name)
+    if p.suffix.lower() == ".pptx":
+        fp = p if p.is_absolute() else (base / p)
+        if not fp.exists():
+            return None, f"模板文件不存在：{name}"
+        return fp, None
+    fp = TEMPLATE_DIR / f"{name}.pptx"
+    if not fp.exists():
+        have = sorted(x.stem for x in TEMPLATE_DIR.glob("*.pptx")) if TEMPLATE_DIR.is_dir() else []
+        return None, f"模板「{name}」不存在，内置模板：{'、'.join(have) if have else '无'}"
+    return fp, None
+
+
+def theme_font(prs):
+    """从 theme1.xml 读主题字体，读不到返回 None。"""
+    try:
+        root = parse_xml(prs.slide_masters[0].part.part_related_by(RT.THEME).blob)
+    except Exception:
+        return None
+    fs = root.find(".//" + qn("a:fontScheme"))
+    major = fs.find(qn("a:majorFont")) if fs is not None else None
+    if major is not None:
+        for tag in ("a:ea", "a:latin"):      # 中文在 ea 里，latin 只兜底
+            el = major.find(qn(tag))
+            if el is not None and el.get("typeface"):
+                return el.get("typeface")
+    return None
+
+
+def pick_layouts(prs):
+    """按页面类型挑版式。
+
+    `--promote` 转出来的模板会把两个版式改名成「封面版式」「正文版式」（同一个则叫
+    「统一版式」），这里优先认它们；否则退回 PowerPoint 中文默认名。
+    """
+    by_name = {lay.name.strip(): lay for lay in prs.slide_layouts}
+
+    only = by_name.get("统一版式")
+    if only is not None:
+        return {k: only for k in ("封面", "章节", "封底", "目录", "正文")}
+
+    cover = by_name.get("封面版式")
+    body = by_name.get("正文版式")
+    if cover is not None and body is not None:
+        return {"封面": cover, "章节": cover, "封底": cover, "目录": body, "正文": body}
+
+    blank = by_name.get("空白") or by_name.get("Blank")
+    cover = cover or by_name.get("标题幻灯片") or blank
+    body = body or by_name.get("标题和内容") or blank
+    if cover is None or body is None:
+        blank = blank or min(prs.slide_layouts, key=lambda x: len(x.placeholders))
+        cover = cover or blank
+        body = body or blank
+    return {"封面": cover, "章节": cover, "封底": cover, "目录": body, "正文": body}
+
+
+def pick_blank_layout(prs):
+    for lay in prs.slide_layouts:
+        if lay.name.strip() in ("空白", "Blank"):
+            return lay
+    return min(prs.slide_layouts, key=lambda x: len(x.placeholders))
+
+
+def promote_decor(src_slide, layout):
+    """把一张示例页上的装饰（非文字形状）搬进版式，图片资源重新挂关系。
+
+    第三方模板常把版式做成空的、装饰逐页画在幻灯片上；搬进版式后，用这个版式
+    新建的每一页都会自动带上装饰。返回搬过去的形状个数。
+    """
+    from copy import deepcopy
+    sp_tree = layout._element.cSld.spTree
+    n = 0
+    for shape in src_slide.shapes:
+        if shape.is_placeholder:
+            continue
+        if shape.has_text_frame and shape.text_frame.text.strip():
+            continue                    # 带字的是内容，不是装饰
+        el = deepcopy(shape._element)
+        for blip in el.iter(qn("a:blip")):   # 图片要重新关联到版式
+            rid = blip.get(qn("r:embed"))
+            if rid:
+                blip.set(qn("r:embed"), layout.part.relate_to(
+                    src_slide.part.related_part(rid), RT.IMAGE))
+        sp_tree.append(el)
+        n += 1
+    return n
+
+
+JUNK_MARKS = ("1ppt.com", "http://", "https://", "www.", "单击此处编辑",
+              "单击此处添加", "点击此处添加", "单击此处输入")
+
+
+def _shape_text(shape):
+    """取形状里的文字，组形状往里看一眼。"""
+    parts = []
+    if shape.has_text_frame:
+        parts.append(shape.text_frame.text)
+    if shape.shape_type == 6:                 # MSO_SHAPE_TYPE.GROUP
+        try:
+            for sub in shape.shapes:
+                if sub.has_text_frame:
+                    parts.append(sub.text_frame.text)
+        except Exception:
+            pass
+    return " ".join(parts)
+
+
+def clean_template_decor(prs):
+    """删掉模板里写死的广告链接和「单击此处编辑…」提示字。返回删掉的个数。
+
+    第三方模板常把占位符提示和下载站广告直接写成普通文本框，套用时会一起显形。
+    """
+    removed = 0
+    for container in [prs.slide_masters[0]] + list(prs.slide_layouts):
+        for shape in list(container.shapes):
+            if shape.is_placeholder:
+                continue
+            text = _shape_text(shape)
+            if text and any(k in text for k in JUNK_MARKS):
+                shape._element.getparent().remove(shape._element)
+                removed += 1
+    return removed
+
+
+def strip_placeholders(container):
+    """删掉容器里的占位符。版式上的空占位符会被幻灯片继承，露出『单击此处…』。"""
+    for ph in list(container.placeholders):
+        ph._element.getparent().remove(ph._element)
+
+
+def drop_slides(prs):
+    """清掉模板自带的示例页，只留母版／版式／主题。返回清掉的页数。"""
+    lst = prs.slides._sldIdLst
+    n = len(lst)
+    for sldId in list(lst):
+        prs.part.drop_rel(sldId.get(qn("r:id")))
+        lst.remove(sldId)
+    return n
+
+
+def open_template(path):
+    """返回 (prs, 模板字体, 版式映射, 清理统计)；尺寸不对就抛 ValueError。"""
+    prs = Presentation(str(path))
+    w, h = prs.slide_width / IN, prs.slide_height / IN
+    if abs(w / h - 16 / 9) > 0.01:
+        raise ValueError(f"模板 {w:.2f}×{h:.2f} 英寸（{w / h:.2f}:1），本工具只支持 16:9")
+    if abs(w - 13.3333) > 0.05 or abs(h - 7.5) > 0.05:
+        raise ValueError(f"模板 {w:.2f}×{h:.2f} 英寸，不是标准 13.333×7.5，坐标对不上")
+    font = theme_font(prs)
+    stripped = drop_slides(prs)       # 模板自带的示例页不能留
+    junk = clean_template_decor(prs)  # 写死的广告与提示字
+    layouts = pick_layouts(prs)
+    seen = {}
+    for lay in layouts.values():
+        if id(lay._element) not in seen:
+            seen[id(lay._element)] = lay
+            strip_placeholders(lay)   # 版式上的空占位符会漏出来
+    strip_placeholders(prs.slide_masters[0])
+    return prs, font, layouts, dict(slides=stripped, junk=junk)
 
 
 def fill_toc(pages):
@@ -245,9 +420,6 @@ def validate(pages, base, header):
                 warnings.append(f"{tag} 有一个空的文本块")
     if not pages:
         errors.append("没有解析到任何页面，检查是不是漏了 `## 第1页`")
-    tpl = header.get("模板", "")
-    if tpl:
-        warnings.append(f"模板模式未实现，已忽略「模板：{tpl}」，本次使用内置版式")
     pal, perr = resolve_palette(header)
     if perr:
         errors.append(perr)
@@ -264,10 +436,20 @@ def rgb(h):
     return RGBColor.from_string(h)
 
 
-def new_slide(prs, pal):
-    s = prs.slides.add_slide(prs.slide_layouts[6])
-    s.background.fill.solid()
-    s.background.fill.fore_color.rgb = rgb(pal["bg"])
+def contrast_text(hexcolor):
+    """在给定底色上看得清的文字色：浅底用深字，深底用白字。"""
+    r, g, b = (int(hexcolor[i:i + 2], 16) / 255 for i in (0, 2, 4))
+    lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    return "1A2233" if lum > 0.6 else "FFFFFF"
+
+
+def new_slide(prs, pal, layout=None, paint_bg=True):
+    s = prs.slides.add_slide(layout or prs.slide_layouts[6])
+    for ph in list(s.placeholders):          # 模板的空白版式可能残留占位符
+        ph._element.getparent().remove(ph._element)
+    if paint_bg:                             # 模板模式下不刷底色，否则盖掉母版背景
+        s.background.fill.solid()
+        s.background.fill.fore_color.rgb = rgb(pal["bg"])
     return s
 
 
@@ -427,7 +609,7 @@ def render_table(slide, page, box, pal, font):
             r.font.size = Pt(size)
             r.font.bold = (i == 0)
             r.font.name = font
-            r.font.color.rgb = rgb("FFFFFF" if i == 0 else pal["fg"])
+            r.font.color.rgb = rgb(contrast_text(pal["a1"]) if i == 0 else pal["fg"])
     if page["tcap"]:
         textbox(slide, x, y + sum(heights) + 0.05, w, 0.26, page["tcap"][:1], 9,
                 pal["fg"], align=PP_ALIGN.CENTER, font=font)
@@ -545,13 +727,14 @@ def render_closing(slide, page, pal, font):
 
 # ---------------------------------------------------------------- 主流程
 
-def build(pages, pal, out, base, font):
-    prs = Presentation()
-    prs.slide_width = Emu(W)
-    prs.slide_height = Emu(H)
+def build(prs, pages, pal, out, base, font, layouts=None, paint_bg=True):
+    if prs is None:
+        prs = Presentation()
+        prs.slide_width = Emu(W)
+        prs.slide_height = Emu(H)
     sec_idx = 0
     for page in pages:
-        slide = new_slide(prs, pal)
+        slide = new_slide(prs, pal, (layouts or {}).get(page["type"]), paint_bg)
         t = page["type"]
         if t == "封面":
             render_cover(slide, page, pal, font)
@@ -573,21 +756,117 @@ def build(pages, pal, out, base, font):
     return len(prs.slides)
 
 
+def make_template(src, out, cover_no=1, body_no=0):
+    """把模板修成真能用的底板。
+
+    分两种情形：
+    - 装饰本来就在版式里（很多模板用整版图片做版式背景）→ 直接用那个版式；
+    - 装饰逐页画在幻灯片上、版式是空的 → 从样板页把装饰搬进版式。
+    最后把两个版式改名成「封面版式」「正文版式」，运行时按名字取。
+    """
+    prs = Presentation(str(src))
+    w, h = prs.slide_width / IN, prs.slide_height / IN
+    if abs(w - 13.3333) > 0.05 or abs(h - 7.5) > 0.05:
+        raise ValueError(f"模板 {w:.2f}×{h:.2f} 英寸，需要 13.333×7.5 的 16:9")
+    junk = clean_template_decor(prs)
+
+    slides = list(prs.slides)
+    if not slides:
+        raise ValueError("模板里没有页面，挑不出样板")
+    cover_slide = slides[min(max(cover_no, 1), len(slides)) - 1]
+
+    if not body_no:                          # 自动挑：版式与封面不同的第一页
+        body_slide = cover_slide
+        for s in slides:
+            if s.slide_layout.name != cover_slide.slide_layout.name:
+                body_slide = s
+                break
+    else:
+        body_slide = slides[min(max(body_no, 1), len(slides)) - 1]
+
+    cover_lay = cover_slide.slide_layout
+    body_lay = body_slide.slide_layout
+
+    def has_decor(lay):
+        return sum(1 for s in lay.shapes if not s.is_placeholder) > 0
+
+    n_cover = n_body = 0
+    if not has_decor(cover_lay):
+        n_cover = promote_decor(cover_slide, cover_lay)
+    if body_lay is not cover_lay and not has_decor(body_lay):
+        n_body = promote_decor(body_slide, body_lay)
+
+    if cover_lay is body_lay:
+        cover_lay._element.cSld.set("name", "统一版式")
+    else:
+        cover_lay._element.cSld.set("name", "封面版式")
+        body_lay._element.cSld.set("name", "正文版式")
+
+    stripped = drop_slides(prs)
+    for lay in {id(cover_lay._element): cover_lay, id(body_lay._element): body_lay}.values():
+        strip_placeholders(lay)
+    strip_placeholders(prs.slide_masters[0])
+
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    prs.save(str(out))
+    return dict(cover=n_cover, body=n_body, slides=stripped, junk=junk,
+                cover_layout=cover_lay.name, body_layout=body_lay.name)
+
+
 def main():
     ap = argparse.ArgumentParser(description="源文稿 → PPT")
     ap.add_argument("source")
     ap.add_argument("-o", "--out")
     ap.add_argument("--check-only", action="store_true")
-    ap.add_argument("--font", default="Microsoft YaHei")
+    ap.add_argument("--font", default=None)
+    ap.add_argument("--promote", action="store_true",
+                    help="把源文件示例页的装饰搬进版式，输出一份可用模板")
+    ap.add_argument("--cover", type=int, default=1, help="用第几页当封面样板（默认 1）")
+    ap.add_argument("--body", type=int, default=0, help="用第几页当正文样板（默认自动找）")
     args = ap.parse_args()
 
     src = Path(args.source)
     if not src.exists():
         sys.exit(f"找不到文稿：{src}")
+
+    if args.promote:
+        if not args.out:
+            sys.exit("--promote 需要 -o 指定输出的模板文件")
+        try:
+            info = make_template(src, args.out, args.cover, args.body)
+        except Exception as e:
+            sys.exit(f"转换失败：{e}")
+        print(f"已生成模板：{args.out}")
+        print(f"  封面版式「{info['cover_layout']}」、正文版式「{info['body_layout']}」")
+        print(f"  新搬入装饰：封面 {info['cover']} 个、正文 {info['body']} 个（0 表示版式本来就有装饰）")
+        print(f"  清掉示例页 {info['slides']} 张、广告／提示文本框 {info['junk']} 个")
+        print("  用法：文件头写「模板：" + str(args.out) + "」")
+        return
     header, pages = parse(decode_text(src.read_bytes()))
     base = src.parent
     fill_toc(pages)
+
+    # 模板：只当底板，提供尺寸/背景/母版装饰/主题色/主题字体，排版还是我们自己的
+    tpl_name = header.get("模板", "").strip()
+    tpl_prs = tpl_layout = None
+    tpl_pal, tpl_font, tpl_err = {}, None, None
+    tpl_stripped = {}
+    tpl_layout = None
+    if tpl_name:
+        fp, err = resolve_template(tpl_name, base)
+        if err:
+            tpl_err = err
+        else:
+            try:
+                tpl_prs, tpl_font, tpl_layout, tpl_stripped = open_template(fp)
+            except Exception as e:
+                tpl_err = f"模板「{tpl_name}」用不了：{e}"
+
     errors, warnings, pal = validate(pages, base, header)
+    if tpl_err:
+        errors.insert(0, tpl_err)
+    font = args.font or tpl_font or "Microsoft YaHei"
 
     print(f"解析到 {len(pages)} 页")
     for w in warnings:
@@ -609,9 +888,18 @@ def main():
     else:
         out = base / (src.stem + ".pptx")
     out.parent.mkdir(parents=True, exist_ok=True)
-    n = build(pages, pal, out, base, args.font)
+    n = build(tpl_prs, pages, pal, out, base, font, tpl_layout, paint_bg=tpl_prs is None)
     print(f"已生成 {n} 页：{out}")
+    if tpl_prs is not None:
+        bits = []
+        if tpl_stripped.get("slides"):
+            bits.append(f"清掉 {tpl_stripped['slides']} 张示例页")
+        if tpl_stripped.get("junk"):
+            bits.append(f"清掉 {tpl_stripped['junk']} 个广告／提示文本框")
+        note = "，" + "，".join(bits) if bits else ""
+        print(f"模板：{tpl_name}（版式装饰与尺寸已继承{note}）")
     print(f"配色：{header.get('配色') or '深蓝（默认）'}")
+    print(f"字体：{font}")
 
 
 if __name__ == "__main__":
