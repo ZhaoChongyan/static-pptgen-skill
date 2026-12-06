@@ -52,3 +52,7 @@ python install.py
 ## 示例
 
 `pptgen/test/` 下有 `demo.txt`（纯图文）和 `table.txt`（含 Markdown 表格）两份源文稿，以及生成好的 pptx 和预览图。
+
+## 许可证
+
+[MIT](LICENSE)
