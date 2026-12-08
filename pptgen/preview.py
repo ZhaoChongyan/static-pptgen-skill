@@ -3,6 +3,7 @@
 """把生成的 pptx 画成 PNG 预览，用于没有 PowerPoint/LibreOffice 时检查排版。"""
 
 import os
+import re
 import sys
 from io import BytesIO
 from pathlib import Path
@@ -67,6 +68,24 @@ def get_fill(shape):
     return None
 
 
+TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[.,:%/+\-][A-Za-z0-9]+)*|.", re.S)
+
+
+def wrap_text(d, text, font, maxw):
+    """按词换行：拉丁词和数字不拆开（原来会把 155 mm 拆成 15 / 5）。"""
+    lines, cur = [], ""
+    for tok in TOKEN_RE.findall(text):
+        cand = cur + tok
+        if not cur or d.textlength(cand, font=font) <= maxw:
+            cur = cand
+        else:
+            lines.append(cur)
+            cur = tok
+    if cur or not lines:
+        lines.append(cur)
+    return lines
+
+
 def draw_text(d, shape, W, H):
     tf = shape.text_frame
     box = (px(shape.left), px(shape.top), px(shape.width), px(shape.height))
@@ -91,16 +110,7 @@ def draw_text(d, shape, W, H):
         except Exception:
             font = ImageFont.load_default()
         text = "".join(r.text for r in runs)
-        maxw = w
-        lines, cur = [], ""
-        for ch in text:
-            if d.textlength(cur + ch, font=font) <= maxw:
-                cur += ch
-            else:
-                lines.append(cur)
-                cur = ch
-        if cur or not lines:
-            lines.append(cur)
+        lines = wrap_text(d, text, font, w)
         align = str(p.alignment or "")
         for ln in lines:
             lw = d.textlength(ln, font=font)
@@ -117,16 +127,7 @@ def draw_text(d, shape, W, H):
 
 
 def wrap_lines(d, text, font, maxw):
-    lines, cur = [], ""
-    for ch in text:
-        if d.textlength(cur + ch, font=font) <= maxw:
-            cur += ch
-        else:
-            lines.append(cur)
-            cur = ch
-    if cur or not lines:
-        lines.append(cur)
-    return lines
+    return wrap_text(d, text, font, maxw)
 
 
 def draw_table(d, sh):
@@ -224,12 +225,61 @@ def render(path, outdir):
     return outs
 
 
+PS_SCRIPT = r'''
+param([string]$Src, [string]$OutDir)
+$ErrorActionPreference = "Stop"
+$ppt = New-Object -ComObject PowerPoint.Application
+$pres = $ppt.Presentations.Open($Src, $true, $false, $false)
+$n = $pres.Slides.Count
+for ($i = 1; $i -le $n; $i++) {
+  $idx = "{0:D2}" -f $i
+  $path = Join-Path $OutDir ("preview_" + $idx + ".png")
+  $pres.Slides.Item($i).Export($path, "PNG", 1920, 1080)
+}
+$pres.Close()
+$ppt.Quit()
+'''
+
+
+def render_com(src, outdir):
+    """用本机 PowerPoint 导出真渲染，母版/版式装饰都会画出来（仅 Windows）。"""
+    import subprocess
+    import tempfile
+    src_abs = str(Path(src).resolve())
+    out_abs = str(Path(outdir).resolve())
+    script = PS_SCRIPT
+    fd, ps1 = tempfile.mkstemp(suffix=".ps1")
+    os.close(fd)
+    try:
+        Path(ps1).write_text(script, encoding="ascii", errors="replace")
+        r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                            "-File", ps1, "-Src", src_abs, "-OutDir", out_abs],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if r.returncode != 0:
+            print("PowerPoint 导出失败：", (r.stderr or "").strip()[:300])
+            return []
+    finally:
+        try:
+            os.remove(ps1)
+        except OSError:
+            pass
+    return sorted(str(p) for p in Path(outdir).glob("preview_*.png"))
+
+
 if __name__ == "__main__":
-    src = sys.argv[1]
-    outdir = sys.argv[2] if len(sys.argv) > 2 else "."
+    argv = sys.argv[1:]
+    use_com = "--com" in argv
+    if use_com:
+        argv.remove("--com")
+    src = argv[0]
+    outdir = argv[1] if len(argv) > 1 else "."
     Path(outdir).mkdir(parents=True, exist_ok=True)
-    for p in render(src, outdir):
+    outs = render_com(src, outdir) if use_com else render(src, outdir)
+    for p in outs:
         print(p)
+    if use_com:
+        print("（PowerPoint 真渲染，含母版装饰）")
+        sys.exit(0 if outs else 1)
     try:
         prs = Presentation(src)
         extra = sum(1 for m in prs.slide_masters
