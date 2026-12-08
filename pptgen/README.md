@@ -14,7 +14,7 @@ ppt-report/
 │   ├── README.md              本文
 │   ├── SKILL.md               给 AI 用的操作流程
 │   └── test/                  示例文稿、测试图、预览图
-├── 源文稿语法.md               源文稿语法规范 v0.3
+├── 源文稿语法.md               源文稿语法规范 v1.0
 ├── PPT源文稿生成提示词.md      把文章转成源文稿的提示词
 ├── 导入说明.md                 装到 DSH 的说明
 └── install.py / install.bat    安装脚本
